@@ -119,6 +119,26 @@ export default {
       }
     }
 
+    // Reset: drop a flavor's partial export artifacts (an interrupted
+    // export resumes from its shards; a botched one resets cleanly).
+    const resetMatch = pathname.match(/^\/admin\/export\/([a-z0-9_-]+)$/);
+    if (resetMatch && request.method === "DELETE") {
+      if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
+      const flavor = resetMatch[1]!;
+      const dropped: string[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const listing = await env.BUCKET.list({ prefix: `snapshots/${flavor}/`, cursor });
+        for (const obj of listing.objects) {
+          await env.BUCKET.delete(obj.key);
+          dropped.push(obj.key);
+        }
+        if (!listing.truncated) break;
+        cursor = listing.cursor;
+      }
+      return Response.json({ dropped: dropped.length, keys: dropped });
+    }
+
     const genMatch = pathname.match(/^\/admin\/generation\/([a-z0-9_-]+)$/);
     if (genMatch && request.method === "GET") {
       if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
