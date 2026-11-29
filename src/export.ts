@@ -97,6 +97,10 @@ function shardKey(flavor: string, generation: string, no: number): string {
   return `${shardPrefix(flavor, generation)}${String(no).padStart(4, "0")}.jsonl`;
 }
 
+function exhaustedKey(flavor: string, generation: string): string {
+  return `snapshots/${flavor}/${generation}/EXHAUSTED`;
+}
+
 // The generation id: sha256(count + latest indexed_at), 16 hex chars —
 // stable for an unchanged dataset, different for any ingest wave.
 export async function generationOf(db: D1Database, flavor: string): Promise<Generation> {
@@ -141,9 +145,35 @@ export async function exportSlice(
     };
   }
 
-  const existing = await bucket.list({ prefix: shardPrefix(flavor, gen.generation) });
+  const exhaustedObj = await bucket.get(exhaustedKey(flavor, gen.generation));
+  if (exhaustedObj) {
+    const manifest = await manifestOf(bucket, flavor, gen.generation);
+    return {
+      flavor,
+      generation: gen.generation,
+      shard: null,
+      next_cursor: null,
+      records: manifest?.records ?? 0,
+      done: true,
+      skipped: true,
+    };
+  }
+
+  const existing = await bucket.list({
+    prefix: shardPrefix(flavor, gen.generation),
+    include: ["customMetadata"],
+  });
   const shardNo = existing.objects.length;
-  let pageFrom: string | null = opts.cursor ?? null;
+  // A cursor-less invocation resumes from the LAST shard's frontier (its
+  // customMetadata records where the previous slice stopped) — without
+  // this, a fresh caller re-reads from the start and duplicates records
+  // into new shards while undercounting the flavor.
+  let autoCursor: string | null = null;
+  if (!opts.cursor && shardNo > 0) {
+    const last = existing.objects[shardNo - 1]!;
+    autoCursor = last.customMetadata?.resume_cursor || null;
+  }
+  let pageFrom: string | null = opts.cursor ?? autoCursor;
   const max = opts.maxRecords ?? SLICE_RECORDS;
 
   const lines: string[] = [];
@@ -186,9 +216,16 @@ export async function exportSlice(
     await new Promise((r) => setTimeout(r, PAGE_PACE_MS));
   }
 
-  // The cursor rolled past the final record: nothing to write, the export
-  // is done — finalize composes the manifest from the existing shards.
+  // The cursor rolled past the final record: nothing to write. An
+  // auto-resume probe marks the frontier exhausted (a separate marker
+  // object — never over a shard) so later cursor-less calls skip; a
+  // caller-driven empty slice simply finalizes.
   if (records === 0) {
+    if (!opts.cursor && shardNo > 0) {
+      await bucket.put(exhaustedKey(flavor, gen.generation), "exhausted", {
+        httpMetadata: { contentType: "text/plain" },
+      });
+    }
     return {
       flavor,
       generation: gen.generation,
@@ -201,6 +238,7 @@ export async function exportSlice(
     };
   }
 
+  const more = records >= max && !exhausted;
   const key = shardKey(flavor, gen.generation, shardNo);
   const body = new TextEncoder().encode(lines.join(""));
   const sha = await sha256Hex(body);
@@ -213,10 +251,12 @@ export async function exportSlice(
       "export-tool": TOOL,
       records: String(records),
       sha256: sha,
+      // Where the NEXT slice resumes (the frontier this shard ended at).
+      exhausted: exhausted ? "true" : "false",
+      resume_cursor: more ? (lastConsumed ?? "") : "",
     },
   });
 
-  const more = records >= max && !exhausted;
   return {
     flavor,
     generation: gen.generation,
