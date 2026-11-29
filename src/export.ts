@@ -257,8 +257,49 @@ export async function finalizeForGen(
     httpMetadata: { contentType: "application/json" },
   });
   await writePointer(bucket, flavor, gen.generation);
+  await upsertFleetManifest(bucket, manifest);
   void opts;
   return manifest;
+}
+
+// The root fleet manifest: upserted at each finalize so GET /manifest.json
+// reads ONE object (fanning out to every flavor's manifest per request
+// exceeded the worker CPU budget once the census filled in).
+export interface FleetManifest {
+  service: string;
+  tool: string;
+  license: string;
+  snapshots: {
+    flavor: string;
+    generation: string;
+    records: number;
+    bytes: number;
+    shards: number;
+    integrity: string;
+    created: string;
+    license: string;
+  }[];
+}
+
+export async function upsertFleetManifest(bucket: R2Bucket, manifest: SnapshotManifest): Promise<void> {
+  const existing = await bucket.get("manifest.json");
+  const fleet: FleetManifest = existing
+    ? ((await existing.json()) as FleetManifest)
+    : { service: "relaton-dumps", tool: TOOL, license: LICENSE, snapshots: [] };
+  const entry = {
+    flavor: manifest.flavor,
+    generation: manifest.generation,
+    records: manifest.records,
+    bytes: manifest.bytes,
+    shards: manifest.shards.length,
+    integrity: manifest.integrity,
+    created: manifest.created,
+    license: manifest.license,
+  };
+  fleet.snapshots = [...fleet.snapshots.filter((s) => s.flavor !== manifest.flavor), entry].sort((a, b) => a.flavor.localeCompare(b.flavor));
+  await bucket.put("manifest.json", JSON.stringify(fleet, null, 2), {
+    httpMetadata: { contentType: "application/json" },
+  });
 }
 
 // The stable flavor → generation pointer the public routes resolve
