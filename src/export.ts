@@ -120,14 +120,17 @@ export async function exportSlice(
   const gen = await generationOf(db, flavor);
   if (gen.records === 0) throw new Error(`flavor ${flavor} has no records in the dataset`);
 
-  if (await manifestOf(bucket, flavor, gen.generation)) {
-    const manifest = await manifestOf(bucket, flavor, gen.generation);
+  const done_manifest = await manifestOf(bucket, flavor, gen.generation);
+  if (done_manifest) {
+    // The skip path upserts the fleet entry too: a walk over already-done
+    // flavors bootstraps the root manifest for the public route.
+    await upsertFleetManifest(bucket, done_manifest);
     return {
       flavor,
       generation: gen.generation,
       shard: null,
       next_cursor: null,
-      records: manifest?.records ?? 0,
+      records: done_manifest.records,
       done: true,
       skipped: true,
     };
