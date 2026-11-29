@@ -55,6 +55,10 @@ export interface SliceResult {
 
 const PAGE = 250;
 const SLICE_RECORDS = 5_000;
+// D1's burst window is byte-sensitive: itu's 6.7 KB/row records blew
+// through a record-count cap alone (34 MB per slice). Cap bytes at the
+// level iso's successful slices carried (~15 MB).
+const SLICE_BYTES = 15 * 1024 * 1024;
 const PAGE_PACE_MS = 500;
 const LICENSE = "CC-BY-4.0";
 export const TOOL = "relaton-dumps/0.2.0";
@@ -144,6 +148,7 @@ export async function exportSlice(
 
   const lines: string[] = [];
   let records = 0;
+  let sliceBytes = 0;
   // The resume point is the last record actually CONSUMED into the shard —
   // never the page's tail (a page reads up to 500 rows while the slice cap
   // may stop earlier; keying off the page tail skips records).
@@ -165,12 +170,14 @@ export async function exportSlice(
       } catch {
         record = { key: r.key, unparseable: true };
       }
-      lines.push(JSON.stringify({ key: r.key, flavor: r.flavor, file: r.file, indexed_at: r.indexed_at, record }) + "\n");
+      const line = JSON.stringify({ key: r.key, flavor: r.flavor, file: r.file, indexed_at: r.indexed_at, record }) + "\n";
+      lines.push(line);
       records += 1;
+      sliceBytes += line.length;
       lastConsumed = r.key;
-      if (records >= max) break;
+      if (records >= max || sliceBytes >= SLICE_BYTES) break;
     }
-    if (records >= max) break;
+    if (records >= max || sliceBytes >= SLICE_BYTES) break;
     pageFrom = results[results.length - 1]!.key;
     // D1 throttles bursts ("overloaded within a 10 second window") —
     // pace the page reads so slices stay inside the window. Heavy-record
