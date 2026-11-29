@@ -37,16 +37,22 @@ jobs:
             CURSOR=""
             DONE=false
             for i in $(seq 1 200); do
-              RESP=$(curl -sf --max-time 1800 -X POST \
-                -H "Authorization: Bearer $ADMIN_TOKEN" \
-                -H "content-type: application/json" \
-                -d "{\"cursor\":\"$CURSOR\"}" \
-                "$BASE/admin/export/$1") || { echo "export failed: $1"; return 1; }
+              RESP=""
+              for attempt in 1 2 3; do
+                [ "$attempt" != "1" ] && sleep 120
+                RESP=$(curl -sf --max-time 1800 -X POST \
+                  -H "Authorization: Bearer $ADMIN_TOKEN" \
+                  -H "content-type: application/json" \
+                  -d "{\"cursor\":\"$CURSOR\"}" \
+                  "$BASE/admin/export/$1") && break
+                echo "  slice $i attempt $attempt failed (D1 burst) — backing off"
+              done
+              [ -z "$RESP" ] && { echo "export failed: $1 (slice $i unreachable)"; return 1; }
               DONE=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('done', False)).lower())")
               CURSOR=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('next_cursor') or '')")
               echo "  slice $i: done=$DONE records=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('records', 0))")"
               # Back-to-back slices overload D1's burst window — let it recover.
-              sleep 45
+              sleep 120
               [ "$DONE" = "true" ] && break
             done
             echo
