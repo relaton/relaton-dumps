@@ -97,7 +97,8 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
     if (s2.status !== 200) expect(`s2 ### ${s2.status} ${await s2.text()}`).toBe("");
     const second = (await s2.json()) as { done: boolean; records: number; manifest?: { records: number; shards: { records: number; sha256: string }[]; integrity: string; license: string; provenance: { source_repo: string; tool: string } } };
     expect(second.done).toBe(true);
-    expect(second.records).toBe(1);
+    // The done response reports the manifest's total, not the slice's.
+    expect(second.records).toBe(3);
 
     // The manifest composes the shards: per-shard integrity, provenance.
     expect(second.manifest).toBeTruthy();
@@ -106,6 +107,8 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
     expect(manifest.license).toBe("CC-BY-4.0");
     expect(manifest.records).toBe(3);
     expect(manifest.shards).toHaveLength(2);
+    expect(manifest.shards[0]!.records).toBe(2);
+    expect(manifest.shards[1]!.records).toBe(1);
     expect(manifest.shards[0]!.sha256).toBe(first.shard!.sha256);
     expect(manifest.provenance.source_repo).toBe("https://github.com/relaton/relaton-data-rfc");
     expect(manifest.provenance.tool).toContain("relaton-dumps");

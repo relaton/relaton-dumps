@@ -50,6 +50,7 @@ export interface SliceResult {
   records: number;
   done: boolean;
   skipped: boolean;
+  exhausted?: boolean;
 }
 
 const PAGE = 500;
@@ -134,17 +135,25 @@ export async function exportSlice(
 
   const existing = await bucket.list({ prefix: shardPrefix(flavor, gen.generation) });
   const shardNo = existing.objects.length;
-  let lastKey: string | null = opts.cursor ?? null;
+  let pageFrom: string | null = opts.cursor ?? null;
   const max = opts.maxRecords ?? SLICE_RECORDS;
 
   const lines: string[] = [];
   let records = 0;
+  // The resume point is the last record actually CONSUMED into the shard —
+  // never the page's tail (a page reads up to 500 rows while the slice cap
+  // may stop earlier; keying off the page tail skips records).
+  let lastConsumed: string | null = opts.cursor ?? null;
+  let exhausted = false;
   for (;;) {
-    const stmt = lastKey
-      ? db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE flavor = ?1 AND key > ?2 ORDER BY key LIMIT 500").bind(flavor, lastKey)
+    const stmt = pageFrom
+      ? db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE flavor = ?1 AND key > ?2 ORDER BY key LIMIT 500").bind(flavor, pageFrom)
       : db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE flavor = ?1 ORDER BY key LIMIT 500").bind(flavor);
     const { results } = await stmt.all<{ key: string; flavor: string; file: string; data: string; indexed_at: string }>();
-    if (!results || results.length === 0) break;
+    if (!results || results.length === 0) {
+      exhausted = true;
+      break;
+    }
     for (const r of results) {
       let record: unknown;
       try {
@@ -154,13 +163,29 @@ export async function exportSlice(
       }
       lines.push(JSON.stringify({ key: r.key, flavor: r.flavor, file: r.file, indexed_at: r.indexed_at, record }) + "\n");
       records += 1;
+      lastConsumed = r.key;
       if (records >= max) break;
     }
-    lastKey = results[results.length - 1]!.key;
+    if (records >= max) break;
+    pageFrom = results[results.length - 1]!.key;
     // D1 throttles bursts ("overloaded within a 10 second window") —
     // pace the page reads so slices stay inside the window.
     await new Promise((r) => setTimeout(r, 100));
-    if (records >= max) break;
+  }
+
+  // The cursor rolled past the final record: nothing to write, the export
+  // is done — finalize composes the manifest from the existing shards.
+  if (records === 0) {
+    return {
+      flavor,
+      generation: gen.generation,
+      shard: null,
+      next_cursor: null,
+      records: 0,
+      done: true,
+      skipped: false,
+      exhausted,
+    };
   }
 
   const key = shardKey(flavor, gen.generation, shardNo);
@@ -178,12 +203,12 @@ export async function exportSlice(
     },
   });
 
-  const more = records >= max;
+  const more = records >= max && !exhausted;
   return {
     flavor,
     generation: gen.generation,
     shard: { key, records, bytes: body.byteLength, sha256: sha },
-    next_cursor: more ? lastKey : null,
+    next_cursor: more ? lastConsumed : null,
     records,
     done: !more,
     skipped: false,
