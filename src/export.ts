@@ -53,8 +53,9 @@ export interface SliceResult {
   exhausted?: boolean;
 }
 
-const PAGE = 500;
-const SLICE_RECORDS = 10_000;
+const PAGE = 250;
+const SLICE_RECORDS = 5_000;
+const PAGE_PACE_MS = 500;
 const LICENSE = "CC-BY-4.0";
 export const TOOL = "relaton-dumps/0.2.0";
 
@@ -172,8 +173,10 @@ export async function exportSlice(
     if (records >= max) break;
     pageFrom = results[results.length - 1]!.key;
     // D1 throttles bursts ("overloaded within a 10 second window") —
-    // pace the page reads so slices stay inside the window.
-    await new Promise((r) => setTimeout(r, 100));
+    // pace the page reads so slices stay inside the window. Heavy-record
+    // flavors (ieee, itu) read megabytes per page: the pace is what keeps
+    // them inside it.
+    await new Promise((r) => setTimeout(r, PAGE_PACE_MS));
   }
 
   // The cursor rolled past the final record: nothing to write, the export
