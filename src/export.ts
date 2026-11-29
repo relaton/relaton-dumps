@@ -238,7 +238,10 @@ export async function exportSlice(
     };
   }
 
-  const more = records >= max && !exhausted;
+  // A slice is done only when the walk PROVED exhaustion (a page came
+  // back empty) — stopping at the records or bytes cap means there is
+  // more to read and the next slice must resume from lastConsumed.
+  const more = !exhausted;
   const key = shardKey(flavor, gen.generation, shardNo);
   const body = new TextEncoder().encode(lines.join(""));
   const sha = await sha256Hex(body);
