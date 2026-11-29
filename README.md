@@ -16,6 +16,41 @@ this repo's issue tracker.
 OpenCitations-style full dumps: researchers, model trainers, and mirror
 operators consume bulk instead of hammering the API.
 
+## SQL over the dumps (Basin / R2 SQL)
+
+The NDJSON shards are queryable in place with Basin SQL (GA 2026-10-01,
+the former R2 SQL) — register the bucket's files as an Iceberg table (or
+query the NDJSON glob directly where supported) and the whole index
+becomes SQL-for-analysts, complementing the API and the SPARQL plane.
+
+Worked examples (the #175 Phase-0 queries). Shard paths follow
+`snapshots/{flavor}/{generation}/shard-*.jsonl`; the generation per
+flavor comes from `v1/{flavor}/manifest.json`:
+
+```sql
+-- All records of one flavor, latest generation (bind the shard set):
+SELECT key, record
+FROM iceberg.relaton_dumps.flavor_iso
+WHERE record:docidentifier[0]:content LIKE 'ISO 9001%';
+
+-- Relation-type counts per flavor (records carry typed relations):
+SELECT r.type AS relation_type, COUNT(*) AS edges
+FROM iceberg.relaton_dumps.flavor_all,
+     UNNEST(record:relation) AS r
+GROUP BY relation_type
+ORDER BY edges DESC;
+
+-- Records whose titles mention AI governance (the topical-map query):
+SELECT key, record:title[0]:content AS title
+FROM iceberg.relaton_dumps.flavor_all
+WHERE LOWER(record:title[0]:content) LIKE '%artificial intelligence%'
+  AND record:type = 'standard';
+```
+
+Iceberg registration + provenance-as-table-properties (source repos,
+generation sha, export date) land with the Basin Catalog setup; the
+NDJSON shape is the contract both paths read.
+
 ## Cloudflare deployment
 
 - Worker: `data-relaton-org` (`wrangler.jsonc`)
