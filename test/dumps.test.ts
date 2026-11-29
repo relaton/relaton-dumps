@@ -173,5 +173,6 @@ describe("GET /manifest.json", () => {
     expect(body.snapshots.map((s) => s.flavor)).toEqual(["rfc"]);
     expect(body.snapshots[0]!.shards).toBe(2);
     expect(body.pending).toEqual([]);
+    expect(body.snapshots[0]!.manifest_url).toContain("/v1/rfc/manifest.json");
   });
 });
