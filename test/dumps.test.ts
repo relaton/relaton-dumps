@@ -166,7 +166,7 @@ describe("GET /manifest.json", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       license: string;
-      snapshots: { flavor: string; shards: number }[];
+      snapshots: { flavor: string; shards: number; manifest_url: string }[];
       pending: string[];
     };
     expect(body.license).toBe("CC-BY-4.0");
