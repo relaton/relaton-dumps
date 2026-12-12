@@ -1,4 +1,13 @@
 import { exportSlice, finalizeForGen, generationOf, manifestKeyOf, pointerOf, TOOL, type SnapshotManifest } from "./export";
+import {
+  CATALOG_NAMESPACE,
+  catalogTableRef,
+  DEFAULT_CATALOG_URI,
+  DEFAULT_WAREHOUSE,
+  syncCatalogTable,
+  tableNameOf,
+  type BasinConfig,
+} from "./catalog";
 import type { Env } from "./env";
 
 const SERVICE = "relaton-dumps";
@@ -11,6 +20,14 @@ function authorized(request: Request, env: Env): boolean {
 function baseUrl(request: Request): string {
   const url = new URL(request.url);
   return `${url.protocol}//${url.host}`;
+}
+
+function basinConfigOf(env: Env): BasinConfig {
+  return {
+    catalogUri: env.BASIN_CATALOG_URI ?? DEFAULT_CATALOG_URI,
+    warehouse: env.BASIN_WAREHOUSE ?? DEFAULT_WAREHOUSE,
+    token: env.BASIN_CATALOG_TOKEN,
+  };
 }
 
 export default {
@@ -39,11 +56,17 @@ export default {
         }),
       );
       const snapshots = entries.filter((e): e is SnapshotManifest => e !== null);
+      const basin = basinConfigOf(env);
       return Response.json({
         service: SERVICE,
         tool: TOOL,
         license: "CC-BY-4.0",
         flavors: flavors.length,
+        basin: {
+          catalog_uri: basin.catalogUri,
+          warehouse: basin.warehouse,
+          namespace: CATALOG_NAMESPACE,
+        },
         snapshots: snapshots.map((m) => ({
           flavor: m.flavor,
           generation: m.generation,
@@ -53,6 +76,7 @@ export default {
           integrity: m.integrity,
           created: m.created,
           license: m.license,
+          basin_table: `${CATALOG_NAMESPACE}.${tableNameOf(m.flavor)}`,
           manifest_url: `${baseUrl(request)}/v1/${m.flavor}/manifest.json`,
           latest_url: `${baseUrl(request)}/v1/${m.flavor}/latest`,
         })),
@@ -111,7 +135,15 @@ export default {
         if (result.done && !result.skipped) {
           const gen = await generationOf(env.DB, flavor);
           const manifest = await finalizeForGen(env.BUCKET, flavor, gen, { baseUrl: baseUrl(request) });
-          return Response.json({ ...result, records: manifest.records, manifest });
+          const manifestUrl = `${baseUrl(request)}/${manifestKeyOf(flavor, gen.generation)}`;
+          const catalog = await syncCatalogTable(basinConfigOf(env), manifest, manifestUrl).catch((err) => ({
+            flavor,
+            table: tableNameOf(flavor),
+            generation: gen.generation,
+            action: "error",
+            error: err instanceof Error ? err.message : String(err),
+          }));
+          return Response.json({ ...result, records: manifest.records, manifest, catalog });
         }
         return Response.json(result);
       } catch (e) {
@@ -137,6 +169,21 @@ export default {
         cursor = listing.cursor;
       }
       return Response.json({ dropped: dropped.length, keys: dropped });
+    }
+
+    const catalogMatch = pathname.match(/^\/admin\/catalog\/([a-z0-9_-]+)$/);
+    if (catalogMatch && request.method === "POST") {
+      if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
+      const flavor = catalogMatch[1]!;
+      const generation = await pointerOf(env.BUCKET, flavor);
+      if (!generation) return Response.json({ error: `no snapshot for ${flavor}` }, { status: 404 });
+      const obj = await env.BUCKET.get(manifestKeyOf(flavor, generation));
+      if (!obj) return Response.json({ error: `no snapshot for ${flavor}` }, { status: 404 });
+      const manifest = (await obj.json()) as SnapshotManifest;
+      const manifestUrl = `${baseUrl(request)}/${manifestKeyOf(flavor, generation)}`;
+      const basin = basinConfigOf(env);
+      const sync = await syncCatalogTable(basin, manifest, manifestUrl);
+      return Response.json({ ...sync, ref: catalogTableRef(basin, manifest, manifestUrl) });
     }
 
     const genMatch = pathname.match(/^\/admin\/generation\/([a-z0-9_-]+)$/);
