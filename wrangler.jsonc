@@ -21,5 +21,9 @@
       "read_replication": "auto"
     }
   ],
+  "vars": {
+    "BASIN_CATALOG_URI": "https://catalog.cloudflarestorage.com/aad374375919d0610131fc69b1ddfd80/relaton-dumps",
+    "BASIN_WAREHOUSE": "aad374375919d0610131fc69b1ddfd80_relaton-dumps"
+  },
   "routes": [{ "pattern": "data.relaton.org", "custom_domain": true }]
 }
