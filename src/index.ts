@@ -1,4 +1,5 @@
 import { exportSlice, finalizeForGen, generationOf, manifestKeyOf, pointerOf, TOOL, type SnapshotManifest } from "./export";
+import { handleSparql } from "./sparql";
 import {
   CATALOG_NAMESPACE,
   catalogTableRef,
@@ -36,6 +37,10 @@ export default {
 
     if (pathname === "/healthz") {
       return Response.json({ status: "ok", service: SERVICE });
+    }
+
+    if (pathname === "/sparql") {
+      return handleSparql(request, env);
     }
 
     // The flavor list from the indexed search table (DISTINCT on an

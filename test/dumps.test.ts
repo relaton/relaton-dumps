@@ -206,3 +206,113 @@ describe("GET /manifest.json", () => {
     expect(body.snapshots[0]!.manifest_url).toContain("/v1/rfc/manifest.json");
   });
 });
+
+describe("SPARQL 1.1 endpoint (read-only, Oxigraph WASM over the RDF snapshot)", () => {
+  const NS = "https://relaton.org/ontology#";
+  const titlesQuery = `SELECT ?title WHERE { ?s <${NS}title> ?t . ?t <${NS}content> ?title } ORDER BY ?title`;
+  const askQuery = "ASK { ?s ?p ?o }";
+  const sparql = (flavor: string, query: string) =>
+    `https://data.relaton.org/sparql?flavor=${encodeURIComponent(flavor)}&query=${encodeURIComponent(query)}`;
+
+  it("describes itself at GET /sparql", async () => {
+    const res = await SELF.fetch("https://data.relaton.org/sparql");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { endpoint: string; read_only: boolean; limits: { rdf_bytes: number } };
+    expect(body.endpoint).toContain("SPARQL 1.1");
+    expect(body.read_only).toBe(true);
+    expect(body.limits.rdf_bytes).toBe(4096);
+  });
+
+  it("answers a SELECT query as SPARQL JSON via GET", async () => {
+    const res = await SELF.fetch(sparql("rfc", titlesQuery));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/sparql-results+json");
+    const body = (await res.json()) as { head: { vars: string[] }; results: { bindings: { title: { type: string; value: string } }[] } };
+    expect(body.head.vars).toEqual(["title"]);
+    expect(body.results.bindings.map((b) => b.title.value)).toEqual(["Host Software", "QUIC", "TLS 1.3"]);
+  });
+
+  it("accepts a POSTed application/sparql-query with ?flavor=", async () => {
+    const res = await SELF.fetch("https://data.relaton.org/sparql?flavor=rfc", {
+      method: "POST",
+      headers: { "content-type": "application/sparql-query" },
+      body: askQuery,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ head: {}, boolean: true });
+  });
+
+  it("accepts a form-encoded POST carrying query and flavor", async () => {
+    const res = await SELF.fetch("https://data.relaton.org/sparql", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ flavor: "rfc", query: titlesQuery }).toString(),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { results: { bindings: unknown[] } };
+    expect(body.results.bindings).toHaveLength(3);
+  });
+
+  it("answers CONSTRUCT as N-Triples (and honours Accept for results formats)", async () => {
+    const construct = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+    const res = await SELF.fetch(sparql("rfc", construct));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/n-triples");
+    const nt = await res.text();
+    expect(nt).toContain(`<${NS}title>`);
+    expect(nt).toContain('"Host Software"');
+
+    const csv = await SELF.fetch(sparql("rfc", titlesQuery), { headers: { accept: "text/csv" } });
+    expect(csv.status).toBe(200);
+    expect(csv.headers.get("content-type")).toBe("text/csv");
+    expect(await csv.text()).toContain("Host Software");
+  });
+
+  it("returns 404 for a flavor without an RDF snapshot", async () => {
+    const res = await SELF.fetch(sparql("nosuch", askQuery));
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { error: string }).error).toContain("no snapshot");
+  });
+
+  it("returns 400 for a malformed query and rejects SPARQL Update", async () => {
+    const bad = await SELF.fetch(sparql("rfc", "SELECT ?x WHERE { ?x ?y"));
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toContain("SPARQL query error");
+
+    const update = await SELF.fetch(sparql("rfc", `INSERT DATA { <${NS}x> <${NS}y> "z" }`));
+    expect(update.status).toBe(400);
+    expect(((await update.json()) as { error: string }).error).toContain("SPARQL query error");
+  });
+
+  it("returns 405 for non-GET/POST methods", async () => {
+    const res = await SELF.fetch(sparql("rfc", titlesQuery), { method: "DELETE" });
+    expect(res.status).toBe(405);
+  });
+
+  it("returns 413 when the flavor graph exceeds the isolate budget", async () => {
+    const bigTitle = "x".repeat(5000);
+    await DB.prepare("INSERT INTO documents_v2 (key, flavor, file, data, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)")
+      .bind("BIG 1", "big", "big-1.yaml", RECORD("BIG 1", "big", bigTitle), "2026-12-01T00:00:00Z")
+      .run();
+    await DB.prepare("INSERT INTO documents_search (key, flavor, docid, norm) VALUES (?1, ?2, ?3, ?4)")
+      .bind("BIG 1", "big", "BIG 1", "big 1")
+      .run();
+    const exp = await SELF.fetch("https://data.relaton.org/admin/export/big", {
+      method: "POST",
+      headers: auth(),
+      body: JSON.stringify({}),
+    });
+    expect(exp.status).toBe(200);
+    const exported = (await exp.json()) as { done: boolean; manifest?: { rdf?: { bytes: number } } };
+    expect(exported.done).toBe(true);
+    expect(exported.manifest?.rdf?.bytes).toBeGreaterThan(4096);
+
+    const res = await SELF.fetch(sparql("big", askQuery));
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: string; rdf_bytes: number; budget_bytes: number; rdf_manifest_url: string };
+    expect(body.error).toContain("budget");
+    expect(body.budget_bytes).toBe(4096);
+    expect(body.rdf_bytes).toBeGreaterThan(4096);
+    expect(body.rdf_manifest_url).toContain("/v1/big/manifest.json");
+  });
+});

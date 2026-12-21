@@ -11,5 +11,6 @@
     }
   ],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "dumps-test" }],
-  "vars": { "ADMIN_TOKEN": "test-admin" }
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true }],
+  "vars": { "ADMIN_TOKEN": "test-admin", "SPARQL_BUDGET_BYTES": "4096" }
 }
