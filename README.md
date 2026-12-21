@@ -16,6 +16,28 @@ this repo's issue tracker.
 OpenCitations-style full dumps: researchers, model trainers, and mirror
 operators consume bulk instead of hammering the API.
 
+## RDF dumps (N-Triples)
+
+Every snapshot also carries its records as **N-Triples** of the Relaton
+ontology (relaton/relaton-api-js#180), one `.nt` shard per NDJSON shard:
+
+```
+snapshots/{flavor}/{generation}/rdf/shard-{NNNN}.nt
+```
+
+- The vocabulary and JSON-LD context are generated from the LML models in
+  relaton/relaton-models: `relaton/schema/relaton-ontology.ttl` and
+  `relaton/schema/relaton-context.jsonld` (namespace
+  `https://relaton.org/ontology#`, `class` → `rdf:type`, every other key →
+  an ontology property, numbers/booleans typed XSD literals).
+- `v1/{flavor}/manifest.json` lists the RDF shards under `rdf` (record
+  count, bytes, per-shard sha256); `v1/{flavor}/latest` lists them under
+  `rdf_shards` with fetch URLs; the root `/manifest.json` reports
+  `rdf_shards` per snapshot.
+- Shards are served with `content-type: application/n-triples` and the same
+  immutable cache policy as the JSONL shards. They are a derived view of
+  the JSONL snapshot — the JSONL shards remain the canonical dump.
+
 ## SQL over the dumps (Basin Catalog + Basin SQL)
 
 Basin Catalog is active on the `relaton-dumps` R2 bucket:
