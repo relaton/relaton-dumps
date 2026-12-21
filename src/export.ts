@@ -193,7 +193,9 @@ export async function exportSlice(
     const last = existing.objects[shardNo - 1]!;
     autoCursor = last.customMetadata?.resume_cursor || null;
   }
-  let pageFrom: string | null = opts.cursor ?? autoCursor;
+  // The callers' "no cursor" is often the empty string (the export workflow's
+  // first call sends cursor ""), which must fall through to the frontier too.
+  let pageFrom: string | null = opts.cursor || autoCursor;
   const max = opts.maxRecords ?? SLICE_RECORDS;
 
   const lines: string[] = [];
