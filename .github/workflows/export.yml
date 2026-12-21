@@ -50,7 +50,11 @@ jobs:
               [ -z "$RESP" ] && { echo "export failed: $1 (slice $i unreachable)"; return 1; }
               DONE=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('done', False)).lower())")
               CURSOR=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('next_cursor') or '')")
-              echo "  slice $i: done=$DONE records=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('records', 0))")"
+              SKIPPED=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('skipped', False)).lower())")
+              echo "  slice $i: done=$DONE skipped=$SKIPPED records=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('records', 0))")"
+              # Already-exported generations answer skipped without touching
+              # the dataset — no burst to wait out, move to the next flavor.
+              [ "$SKIPPED" = "true" ] && break
               # Back-to-back slices overload D1's burst window — let it recover.
               sleep 120
               [ "$DONE" = "true" ] && break
