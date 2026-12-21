@@ -8,6 +8,8 @@
 // cursor; the zero-row invocation finalizes the manifest. The fleet
 // workflow loops on next_cursor until done.
 //
+import { recordsToNTriples } from "./rdf";
+
 // Immutability: a shard object is written once and never rewritten; a
 // generation's manifest exists only after its last shard, so consumers
 // can never see a partial generation as complete.
@@ -25,6 +27,12 @@ export interface ShardInfo {
   sha256: string;
 }
 
+export interface RdfDumpInfo {
+  records: number;
+  bytes: number;
+  shards: ShardInfo[];
+}
+
 export interface SnapshotManifest {
   flavor: string;
   generation: string;
@@ -32,6 +40,9 @@ export interface SnapshotManifest {
   bytes: number;
   integrity: "per-shard";
   shards: ShardInfo[];
+  /** The same records as N-Triples of the generated Relaton ontology
+   * (relaton-api-js#180); one `.nt` shard per NDJSON shard. */
+  rdf?: RdfDumpInfo;
   created: string;
   license: string;
   provenance: {
@@ -46,6 +57,7 @@ export interface SliceResult {
   flavor: string;
   generation: string;
   shard: ShardInfo | null;
+  rdf_shard?: ShardInfo | null;
   next_cursor: string | null;
   records: number;
   done: boolean;
@@ -95,6 +107,14 @@ function shardPrefix(flavor: string, generation: string): string {
 
 function shardKey(flavor: string, generation: string, no: number): string {
   return `${shardPrefix(flavor, generation)}${String(no).padStart(4, "0")}.jsonl`;
+}
+
+function rdfPrefix(flavor: string, generation: string): string {
+  return `snapshots/${flavor}/${generation}/rdf/`;
+}
+
+function rdfShardKey(flavor: string, generation: string, no: number): string {
+  return `${rdfPrefix(flavor, generation)}shard-${String(no).padStart(4, "0")}.nt`;
 }
 
 function exhaustedKey(flavor: string, generation: string): string {
@@ -177,6 +197,7 @@ export async function exportSlice(
   const max = opts.maxRecords ?? SLICE_RECORDS;
 
   const lines: string[] = [];
+  const rdfRecords: unknown[] = [];
   let records = 0;
   let sliceBytes = 0;
   // The resume point is the last record actually CONSUMED into the shard —
@@ -202,6 +223,7 @@ export async function exportSlice(
       }
       const line = JSON.stringify({ key: r.key, flavor: r.flavor, file: r.file, indexed_at: r.indexed_at, record }) + "\n";
       lines.push(line);
+      rdfRecords.push(record);
       records += 1;
       sliceBytes += line.length;
       lastConsumed = r.key;
@@ -260,10 +282,26 @@ export async function exportSlice(
     },
   });
 
+  const rdfKey = rdfShardKey(flavor, gen.generation, shardNo);
+  const rdfBody = new TextEncoder().encode(recordsToNTriples(rdfRecords));
+  const rdfSha = await sha256Hex(rdfBody);
+  await bucket.put(rdfKey, rdfBody as BufferSource, {
+    httpMetadata: { contentType: "application/n-triples" },
+    customMetadata: {
+      flavor,
+      generation: gen.generation,
+      license: LICENSE,
+      "export-tool": TOOL,
+      records: String(records),
+      sha256: rdfSha,
+    },
+  });
+
   return {
     flavor,
     generation: gen.generation,
     shard: { key, records, bytes: body.byteLength, sha256: sha },
+    rdf_shard: { key: rdfKey, records, bytes: rdfBody.byteLength, sha256: rdfSha },
     next_cursor: more ? lastConsumed : null,
     records,
     done: !more,
@@ -293,6 +331,18 @@ export async function finalizeForGen(
     records += shardRecords;
     bytes += obj.size;
   }
+  const rdfListed = await bucket.list({ prefix: rdfPrefix(flavor, gen.generation), include: ["customMetadata"] });
+  const rdfShards: ShardInfo[] = [];
+  let rdfRecords = 0;
+  let rdfBytes = 0;
+  for (const obj of rdfListed.objects) {
+    const shardRecords = Number(obj.customMetadata?.records ?? 0);
+    const shaMd = obj.customMetadata?.sha256 ?? "";
+    if (!shardRecords || !shaMd) throw new Error(`rdf shard ${obj.key} lacks its checksum metadata`);
+    rdfShards.push({ key: obj.key, records: shardRecords, bytes: obj.size, sha256: shaMd });
+    rdfRecords += shardRecords;
+    rdfBytes += obj.size;
+  }
   const manifest: SnapshotManifest = {
     flavor,
     generation: gen.generation,
@@ -300,6 +350,7 @@ export async function finalizeForGen(
     bytes,
     integrity: "per-shard",
     shards,
+    ...(rdfShards.length > 0 ? { rdf: { records: rdfRecords, bytes: rdfBytes, shards: rdfShards } } : {}),
     created: new Date().toISOString().slice(0, 10),
     license: LICENSE,
     provenance: {
@@ -331,6 +382,7 @@ export interface FleetManifest {
     records: number;
     bytes: number;
     shards: number;
+    rdf_shards?: number;
     integrity: string;
     created: string;
     license: string;
@@ -348,6 +400,7 @@ export async function upsertFleetManifest(bucket: R2Bucket, manifest: SnapshotMa
     records: manifest.records,
     bytes: manifest.bytes,
     shards: manifest.shards.length,
+    rdf_shards: manifest.rdf?.shards.length ?? 0,
     integrity: manifest.integrity,
     created: manifest.created,
     license: manifest.license,

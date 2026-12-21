@@ -83,11 +83,13 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
       body: JSON.stringify({ max_records: 2 }),
     });
     if (s1.status !== 200) expect(`s1 ### ${s1.status} ${await s1.text()}`).toBe("");
-    const first = (await s1.json()) as { done: boolean; next_cursor: string | null; records: number; shard: { key: string; sha256: string } | null };
+    const first = (await s1.json()) as { done: boolean; next_cursor: string | null; records: number; shard: { key: string; sha256: string } | null; rdf_shard?: { key: string; records: number; sha256: string } | null };
     expect(first.done).toBe(false);
     expect(first.records).toBe(2);
     expect(first.next_cursor).toBeTruthy();
     expect(first.shard?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.rdf_shard?.records).toBe(2);
+    expect(first.rdf_shard?.sha256).toMatch(/^[0-9a-f]{64}$/);
 
     const s2 = await SELF.fetch("https://data.relaton.org/admin/export/rfc", {
       method: "POST",
@@ -95,7 +97,7 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
       body: JSON.stringify({ cursor: first.next_cursor, max_records: 2 }),
     });
     if (s2.status !== 200) expect(`s2 ### ${s2.status} ${await s2.text()}`).toBe("");
-    const second = (await s2.json()) as { done: boolean; records: number; manifest?: { records: number; shards: { records: number; sha256: string }[]; integrity: string; license: string; provenance: { source_repo: string; tool: string } } };
+    const second = (await s2.json()) as { done: boolean; records: number; manifest?: { records: number; shards: { records: number; sha256: string }[]; rdf?: { records: number; bytes: number; shards: { records: number; sha256: string }[] }; integrity: string; license: string; provenance: { source_repo: string; tool: string } } };
     expect(second.done).toBe(true);
     // The done response reports the manifest's total, not the slice's.
     expect(second.records).toBe(3);
@@ -112,6 +114,18 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
     expect(manifest.shards[0]!.sha256).toBe(first.shard!.sha256);
     expect(manifest.provenance.source_repo).toBe("https://github.com/relaton/relaton-data-rfc");
     expect(manifest.provenance.tool).toContain("relaton-dumps");
+
+    // The same records as N-Triples of the Relaton ontology, one .nt shard
+    // per NDJSON shard (relaton-api-js#180).
+    expect(manifest.rdf).toBeTruthy();
+    const rdf = manifest.rdf!;
+    expect(rdf.records).toBe(3);
+    expect(rdf.shards).toHaveLength(2);
+    expect(rdf.shards[0]!.records).toBe(2);
+    expect(rdf.shards[0]!.sha256).toBe(first.rdf_shard!.sha256);
+    expect(rdf.shards[1]!.records).toBe(1);
+    expect(rdf.bytes).toBeGreaterThan(0);
+    expect(rdf.shards[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("serves shards immutable and resolves the flavor pointer", async () => {
@@ -121,9 +135,10 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
 
     const latest = await SELF.fetch("https://data.relaton.org/v1/rfc/latest");
     expect(latest.status).toBe(200);
-    const pointers = (await latest.json()) as { generation: string; shards: { url: string; sha256: string }[] };
+    const pointers = (await latest.json()) as { generation: string; shards: { url: string; sha256: string }[]; rdf_shards: { url: string; sha256: string; records: number }[] };
     expect(pointers.generation).toBe(manifest.generation);
     expect(pointers.shards).toHaveLength(2);
+    expect(pointers.rdf_shards).toHaveLength(2);
 
     const shardUrl = new URL(pointers.shards[0]!.url);
     const shard = await SELF.fetch(`https://data.relaton.org${shardUrl.pathname}`);
@@ -135,6 +150,20 @@ describe("POST /admin/export/:flavor (sharded, cursor-resumable)", () => {
     const first = JSON.parse(lines[0]!) as { key: string; record: { title: unknown[] } };
     expect(first.key).toBe("RFC 1");
     expect(first.record.title[0]).toMatchObject({ content: "Host Software" });
+
+    // The RDF shard of the same records: N-Triples of the Relaton ontology.
+    const rdfUrl = new URL(pointers.rdf_shards[0]!.url);
+    const rdfShard = await SELF.fetch(`https://data.relaton.org${rdfUrl.pathname}`);
+    expect(rdfShard.status).toBe(200);
+    expect(rdfShard.headers.get("cache-control")).toContain("immutable");
+    expect(rdfShard.headers.get("content-type")).toBe("application/n-triples");
+    const nt = await rdfShard.text();
+    expect(nt).toContain("<https://relaton.org/ontology#docidentifier>");
+    expect(nt).toContain("<https://relaton.org/ontology#title>");
+    expect(nt).toContain('"Host Software"');
+    // Two records: both RFC keys appear as docidentifier content literals.
+    expect(nt).toContain('"RFC 1"');
+    expect(nt).toContain('"RFC 8446"');
   });
 
   it("skips regeneration of an unchanged generation", async () => {
@@ -166,12 +195,13 @@ describe("GET /manifest.json", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       license: string;
-      snapshots: { flavor: string; shards: number; manifest_url: string }[];
+      snapshots: { flavor: string; shards: number; rdf_shards: number; manifest_url: string }[];
       pending: string[];
     };
     expect(body.license).toBe("CC-BY-4.0");
     expect(body.snapshots.map((s) => s.flavor)).toEqual(["rfc"]);
     expect(body.snapshots[0]!.shards).toBe(2);
+    expect(body.snapshots[0]!.rdf_shards).toBe(2);
     expect(body.pending).toEqual([]);
     expect(body.snapshots[0]!.manifest_url).toContain("/v1/rfc/manifest.json");
   });

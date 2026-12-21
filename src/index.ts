@@ -73,6 +73,7 @@ export default {
           records: m.records,
           bytes: m.bytes,
           shards: m.shards.length,
+          rdf_shards: m.rdf?.shards.length ?? 0,
           integrity: m.integrity,
           created: m.created,
           license: m.license,
@@ -102,20 +103,31 @@ export default {
           bytes: s.bytes,
           sha256: s.sha256,
         })),
+        rdf_shards: (manifest.rdf?.shards ?? []).map((s) => ({
+          url: `${baseUrl(request)}/${s.key}`,
+          records: s.records,
+          bytes: s.bytes,
+          sha256: s.sha256,
+        })),
         records: manifest.records,
       });
     }
 
     // Shard objects: single-PUT, immutable, per-shard checksums in the
     // manifest and the object metadata.
-    const objectMatch = pathname.match(/^\/(snapshots\/[a-z0-9_-]+\/[0-9a-f]{16}\/(?:manifest\.json|shard-\d{4}\.jsonl))$/);
+    const objectMatch = pathname.match(/^\/(snapshots\/[a-z0-9_-]+\/[0-9a-f]{16}\/(?:manifest\.json|shard-\d{4}\.jsonl|rdf\/shard-\d{4}\.nt))$/);
     if (objectMatch && request.method === "GET") {
       const obj = await env.BUCKET.get(objectMatch[1]!);
       if (!obj) return new Response("not found\n", { status: 404 });
-      const isShard = objectMatch[1]!.endsWith(".jsonl");
+      const key = objectMatch[1]!;
+      const contentType = key.endsWith(".jsonl")
+        ? "application/x-ndjson"
+        : key.endsWith(".nt")
+        ? "application/n-triples"
+        : "application/json";
       return new Response(obj.body, {
         headers: {
-          "content-type": isShard ? "application/x-ndjson" : "application/json",
+          "content-type": contentType,
           // Snapshots are immutable: published generations cache forever.
           "cache-control": "public, max-age=31536000, immutable",
         },
