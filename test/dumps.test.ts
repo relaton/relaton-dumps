@@ -316,3 +316,47 @@ describe("SPARQL 1.1 endpoint (read-only, Oxigraph WASM over the RDF snapshot)",
     expect(body.rdf_manifest_url).toContain("/v1/big/manifest.json");
   });
 });
+
+describe("auto-resume of an interrupted export (cursor-less call)", () => {
+  it("resumes from the last shard's frontier instead of re-reading from the start", async () => {
+    const keys = ["RSM 1", "RSM 2", "RSM 3", "RSM 4"];
+    for (const k of keys) {
+      await DB.prepare("INSERT INTO documents_v2 (key, flavor, file, data, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5)")
+        .bind(k, "rsm", `rsm-${k.toLowerCase().replace(/ /g, "-")}.yaml`, RECORD(k, "rsm", `Resume ${k}`), "2026-12-01T00:00:00Z")
+        .run();
+    }
+    const s1 = await SELF.fetch("https://data.relaton.org/admin/export/rsm", {
+      method: "POST",
+      headers: auth(),
+      body: JSON.stringify({ max_records: 2 }),
+    });
+    expect(s1.status).toBe(200);
+    const first = (await s1.json()) as { done: boolean; records: number; next_cursor: string | null };
+    expect(first.done).toBe(false);
+    expect(first.records).toBe(2);
+    expect(first.next_cursor).toBeTruthy();
+
+    // A fresh cursor-less invocation — the export workflow's first call sends
+    // cursor "" — resumes from the last shard's frontier, not from the start.
+    const s2 = await SELF.fetch("https://data.relaton.org/admin/export/rsm", {
+      method: "POST",
+      headers: auth(),
+      body: JSON.stringify({ cursor: "" }),
+    });
+    expect(s2.status).toBe(200);
+    const second = (await s2.json()) as { done: boolean; records: number; manifest?: { records: number; shards: { records: number }[] } };
+    expect(second.done).toBe(true);
+    expect(second.records).toBe(4);
+    expect(second.manifest?.records).toBe(4);
+    expect(second.manifest?.shards).toHaveLength(2);
+    expect(second.manifest?.shards[0]?.records).toBe(2);
+    expect(second.manifest?.shards[1]?.records).toBe(2);
+
+    const latest = await SELF.fetch("https://data.relaton.org/v1/rsm/latest");
+    const pointers = (await latest.json()) as { shards: { url: string }[] };
+    expect(pointers.shards).toHaveLength(2);
+    const shard2 = await SELF.fetch(`https://data.relaton.org${new URL(pointers.shards[1]!.url).pathname}`);
+    const rest = (await shard2.text()).trim().split("\n").map((l) => (JSON.parse(l) as { key: string }).key);
+    expect(rest).toEqual(["RSM 3", "RSM 4"]);
+  });
+});
