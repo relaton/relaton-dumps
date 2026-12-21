@@ -38,6 +38,45 @@ snapshots/{flavor}/{generation}/rdf/shard-{NNNN}.nt
   immutable cache policy as the JSONL shards. They are a derived view of
   the JSONL snapshot — the JSONL shards remain the canonical dump.
 
+## SPARQL 1.1 endpoint (read-only)
+
+`https://data.relaton.org/sparql` answers a read-only SPARQL 1.1 query over
+the RDF snapshot of one flavor, evaluated by Oxigraph compiled to
+WebAssembly inside the Worker.
+
+```sh
+# GET
+curl -sG https://data.relaton.org/sparql \
+  --data-urlencode 'flavor=jcgm' \
+  --data-urlencode 'query=SELECT ?title WHERE { ?s <https://relaton.org/ontology#title> ?t . ?t <https://relaton.org/ontology#content> ?title } ORDER BY ?title'
+
+# POST (application/sparql-query body)
+curl -s -X POST 'https://data.relaton.org/sparql?flavor=jcgm' \
+  -H 'content-type: application/sparql-query' \
+  --data-binary 'ASK { ?s ?p ?o }'
+```
+
+- Selects/asks answer `application/sparql-results+json` by default
+  (`application/sparql-results+xml`, `text/csv`,
+  `text/tab-separated-values` via `Accept`); graph queries
+  (CONSTRUCT/DESCRIBE) answer `application/n-triples` (`text/turtle`,
+  `application/rdf+xml`, `application/ld+json` via `Accept`).
+- Read-only: there is no SPARQL Update path; update queries are rejected.
+- **Scale (measured 2026-12-21).** The flavor graph is loaded into an
+  in-isolate Oxigraph store. Oxigraph's WASM store needs ~0.5 KB per
+  triple (0.51 KB/triple measured over 574k triples) and N-Triples averages
+  ~64 B per triple, so a graph costs ~8× its N-Triples size in WASM
+  memory. A Workers isolate is capped at 128 MB (JS heap + WebAssembly
+  together); the endpoint budgets 4 MiB of N-Triples (~65k triples, ~33 MB
+  WASM). Larger flavor graphs answer **413** with the graph size and the
+  RDF manifest URL — download the N-Triples dumps and load them into an
+  external triple store (Oxigraph, Fuseki, QLever) for those. (Overridable
+  through `SPARQL_BUDGET_BYTES`.)
+- Requests are serialized per isolate: the 128 MB budget is shared across
+  concurrent requests and the WASM heap never shrinks.
+- The vocabulary is the generated Relaton ontology
+  (`https://relaton.org/ontology#`).
+
 ## SQL over the dumps (Basin Catalog + Basin SQL)
 
 Basin Catalog is active on the `relaton-dumps` R2 bucket:
