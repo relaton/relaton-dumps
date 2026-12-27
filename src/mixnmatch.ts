@@ -31,10 +31,13 @@ export const MIXNMATCH_FLEET_KEY = "mixnmatch/manifest.json";
 const LICENSE = "CC-BY-4.0";
 // documents_search rows are narrow (a few hundred bytes) compared with the
 // full-record JSON the snapshot export walks, so a slice can carry more rows.
+// Pacing is the D1 burst-window guard: 1000 rows (~0.3 MB) per second keeps
+// a slice inside the 10-second budget (the first fleet walk at 500 ms/page
+// still hit "D1 DB is overloaded").
 const PAGE = 1000;
 const SLICE_ROWS = 20_000;
-const SLICE_BYTES = 8 * 1024 * 1024;
-const PAGE_PACE_MS = 500;
+const SLICE_BYTES = 4 * 1024 * 1024;
+const PAGE_PACE_MS = 1000;
 
 export interface MixnMatchRow {
   key: string;
