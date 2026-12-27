@@ -70,7 +70,7 @@ recognizes (any other header is ignored there); `flavor`, `docid`, `year`,
 `status` are extra columns for downstream consumers.
 
 Rows come from `documents_search` (the ingest-time query projection) in key
-order, written as 20k-row / 8 MiB TSV shards under
+order, written as 20k-row / 4 MiB TSV shards under
 `mixnmatch/{flavor}/{generation}/shard-NNNN.tsv`, the same generation id as
 the flavor's JSONL/RDF snapshot. `GET /mixnmatch/{flavor}.tsv` concatenates
 the header and the shards on the fly — no flavor is loaded into memory.
