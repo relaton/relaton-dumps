@@ -65,30 +65,37 @@ jobs:
           DONE=false
           for i in $(seq 1 60); do
             RESP=""
-            for attempt in 1 2 3 4; do
-              [ "$attempt" != "1" ] && sleep 90
+            for attempt in $(seq 1 8); do
+              [ "$attempt" != "1" ] && sleep 120
               RESP=$(curl -s --max-time 900 -X POST \
                 -H "Authorization: Bearer $ADMIN_TOKEN" \
                 -H "content-type: application/json" \
                 -d "{\"cursor\":\"$CURSOR\"}" \
                 "$BASE/admin/mixnmatch/$FLAVOR")
-              [ -n "$RESP" ] && break
-              echo "  slice $i attempt $attempt unreachable — backing off"
-            done
-            if [ -z "$RESP" ]; then
-              echo "::error::mixnmatch $FLAVOR: slice $i unreachable"
-              exit 1
-            fi
-            ERR=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('error', ''))")
-            if [ -n "$ERR" ]; then
+              if [ -z "$RESP" ]; then
+                echo "  slice $i attempt $attempt unreachable — backing off"
+                continue
+              fi
+              ERR=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('error', ''))")
+              if [ -z "$ERR" ]; then break; fi
               case "$ERR" in
                 *"no records"*) echo "  $FLAVOR: $ERR (nothing to catalogue)"; exit 0 ;;
-                *) echo "::error::mixnmatch $FLAVOR: $ERR"; exit 1 ;;
               esac
+              # D1's 10-second burst window ("D1 DB is overloaded") is
+              # transient: back off and retry the same cursor.
+              echo "  slice $i attempt $attempt: $ERR — backing off"
+              RESP=""
+            done
+            if [ -z "$RESP" ]; then
+              echo "::error::mixnmatch $FLAVOR: slice $i failed after retries"
+              exit 1
             fi
             read -r DONE SKIPPED RECORDS CURSOR <<< "$(printf '%s' "$RESP" | python3 -c "import json,sys; d=json.load(sys.stdin); print(str(d.get('done', False)).lower(), str(d.get('skipped', False)).lower(), d.get('records', 0), d.get('next_cursor') or '')")"
             echo "  slice $i: done=$DONE skipped=$SKIPPED records=$RECORDS"
             if [ "$DONE" = "true" ]; then break; fi
+            # A slice is ~20k rows: let the burst window recover before the
+            # next one (the snapshot export pauses between slices too).
+            sleep 30
           done
           if [ "$DONE" != "true" ]; then
             echo "::error::mixnmatch $FLAVOR: not finished after 60 slices"
