@@ -1,6 +1,17 @@
 import { exportSlice, finalizeForGen, generationOf, manifestKeyOf, pointerOf, TOOL, type SnapshotManifest } from "./export";
 import { handleSparql } from "./sparql";
 import {
+  MIXNMATCH_COLUMNS,
+  MIXNMATCH_FLEET_KEY,
+  finalizeMixnMatch,
+  mixnMatchManifestOf,
+  mixnMatchPointerOf,
+  mixnMatchSlice,
+  mixnMatchStream,
+  type MixnMatchFleetManifest,
+  type MixnMatchManifest,
+} from "./mixnmatch";
+import {
   CATALOG_NAMESPACE,
   catalogTableRef,
   DEFAULT_CATALOG_URI,
@@ -29,6 +40,27 @@ function basinConfigOf(env: Env): BasinConfig {
     warehouse: env.BASIN_WAREHOUSE ?? DEFAULT_WAREHOUSE,
     token: env.BASIN_CATALOG_TOKEN,
   };
+}
+
+async function dropPrefix(bucket: R2Bucket, prefix: string): Promise<string[]> {
+  const dropped: string[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const listing = await bucket.list({ prefix, cursor });
+    for (const obj of listing.objects) {
+      await bucket.delete(obj.key);
+      dropped.push(obj.key);
+    }
+    if (!listing.truncated) break;
+    cursor = listing.cursor;
+  }
+  return dropped;
+}
+
+async function latestMixnMatch(bucket: R2Bucket, flavor: string): Promise<MixnMatchManifest | null> {
+  const generation = await mixnMatchPointerOf(bucket, flavor);
+  if (!generation) return null;
+  return mixnMatchManifestOf(bucket, flavor, generation);
 }
 
 export default {
@@ -139,6 +171,77 @@ export default {
       });
     }
 
+    // --- Mix'n'match catalogues (relaton-api-js#321) -----------------------
+    // A per-flavor TSV of every index key, streamed from immutable shards.
+    if (pathname === "/mixnmatch" || pathname === "/mixnmatch/manifest.json") {
+      const obj = await env.BUCKET.get(MIXNMATCH_FLEET_KEY);
+      const fleet: MixnMatchFleetManifest = obj
+        ? ((await obj.json()) as MixnMatchFleetManifest)
+        : { service: SERVICE, tool: TOOL, license: "CC-BY-4.0", columns: MIXNMATCH_COLUMNS, flavors: [] };
+      return Response.json({
+        ...fleet,
+        flavors: fleet.flavors.map((f) => ({
+          ...f,
+          catalogue_url: `${baseUrl(request)}/mixnmatch/${f.flavor}.tsv`,
+          manifest_url: `${baseUrl(request)}/mixnmatch/${f.flavor}/manifest.json`,
+          latest_url: `${baseUrl(request)}/mixnmatch/${f.flavor}/latest`,
+        })),
+      });
+    }
+
+    const mixnmatchCatalogue = pathname.match(/^\/mixnmatch\/([a-z0-9_-]+)\.tsv$/);
+    if (mixnmatchCatalogue) {
+      const flavor = mixnmatchCatalogue[1]!;
+      const manifest = await latestMixnMatch(env.BUCKET, flavor);
+      if (!manifest) return Response.json({ error: `no mix'n'match catalogue for ${flavor}` }, { status: 404 });
+      return new Response(mixnMatchStream(env.BUCKET, manifest), {
+        headers: {
+          "content-type": "text/tab-separated-values; charset=utf-8",
+          "content-disposition": `inline; filename="relaton-mixnmatch-${flavor}.tsv"`,
+          // The URL follows the flavor pointer; the shards behind it are
+          // immutable and cache forever.
+          "cache-control": "public, max-age=300",
+        },
+      });
+    }
+
+    const mixnmatchFlavor = pathname.match(/^\/mixnmatch\/([a-z0-9_-]+)\/(manifest\.json|latest)$/);
+    if (mixnmatchFlavor) {
+      const [flavor, what] = [mixnmatchFlavor[1]!, mixnmatchFlavor[2]!];
+      const manifest = await latestMixnMatch(env.BUCKET, flavor);
+      if (!manifest) return Response.json({ error: `no mix'n'match catalogue for ${flavor}` }, { status: 404 });
+      if (what === "manifest.json") return Response.json(manifest);
+      return Response.json({
+        generation: manifest.generation,
+        records: manifest.records,
+        columns: manifest.columns,
+        catalogue_url: `${baseUrl(request)}/mixnmatch/${flavor}.tsv`,
+        manifest_url: `${baseUrl(request)}/mixnmatch/${flavor}/manifest.json`,
+        shards: manifest.shards.map((s) => ({
+          url: `${baseUrl(request)}/${s.key}`,
+          records: s.records,
+          bytes: s.bytes,
+          sha256: s.sha256,
+        })),
+      });
+    }
+
+    // Immutable objects of a published catalogue generation.
+    const mixnmatchObject = pathname.match(/^\/(mixnmatch\/[a-z0-9_-]+\/[0-9a-f]{16}\/(?:manifest\.json|shard-\d{4}\.tsv))$/);
+    if (mixnmatchObject && request.method === "GET") {
+      const obj = await env.BUCKET.get(mixnmatchObject[1]!);
+      if (!obj) return new Response("not found\n", { status: 404 });
+      const key = mixnmatchObject[1]!;
+      return new Response(obj.body, {
+        headers: {
+          "content-type": key.endsWith(".tsv")
+            ? "text/tab-separated-values; charset=utf-8"
+            : "application/json",
+          "cache-control": "public, max-age=31536000, immutable",
+        },
+      });
+    }
+
     const exportMatch = pathname.match(/^\/admin\/export\/([a-z0-9_-]+)$/);
     if (exportMatch && request.method === "POST") {
       if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
@@ -173,18 +276,36 @@ export default {
     const resetMatch = pathname.match(/^\/admin\/export\/([a-z0-9_-]+)$/);
     if (resetMatch && request.method === "DELETE") {
       if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
-      const flavor = resetMatch[1]!;
-      const dropped: string[] = [];
-      let cursor: string | undefined;
-      for (;;) {
-        const listing = await env.BUCKET.list({ prefix: `snapshots/${flavor}/`, cursor });
-        for (const obj of listing.objects) {
-          await env.BUCKET.delete(obj.key);
-          dropped.push(obj.key);
+      const dropped = await dropPrefix(env.BUCKET, `snapshots/${resetMatch[1]!}/`);
+      return Response.json({ dropped: dropped.length, keys: dropped });
+    }
+
+    // Mix'n'match walk: one bounded TSV shard per call; the zero-row call
+    // finalizes the catalogue and moves the flavor pointer (the same
+    // cursor-resume and skip semantics as the snapshot export).
+    const mixnmatchExport = pathname.match(/^\/admin\/mixnmatch\/([a-z0-9_-]+)$/);
+    if (mixnmatchExport && request.method === "POST") {
+      if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
+      const flavor = mixnmatchExport[1]!;
+      const body = await request.json<{ cursor?: string | null; max_rows?: number }>().catch(() => ({}) as { cursor?: string | null; max_rows?: number });
+      try {
+        const result = await mixnMatchSlice(env.DB, env.BUCKET, flavor, {
+          cursor: body?.cursor ?? null,
+          maxRows: body?.max_rows,
+        });
+        if (result.done && !result.skipped) {
+          const gen = await generationOf(env.DB, flavor);
+          const manifest = await finalizeMixnMatch(env.BUCKET, flavor, gen);
+          return Response.json({ ...result, records: manifest.records, manifest });
         }
-        if (!listing.truncated) break;
-        cursor = listing.cursor;
+        return Response.json(result);
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
       }
+    }
+    if (mixnmatchExport && request.method === "DELETE") {
+      if (!authorized(request, env)) return new Response("Forbidden\n", { status: 403 });
+      const dropped = await dropPrefix(env.BUCKET, `mixnmatch/${mixnmatchExport[1]!}/`);
       return Response.json({ dropped: dropped.length, keys: dropped });
     }
 

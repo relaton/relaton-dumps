@@ -1,0 +1,98 @@
+name: mixnmatch
+
+# The Wikidata Mix'n'match catalogue walk (relaton-api-js#321): one TSV per
+# flavor, built from documents_search in bounded, cursor-resumable slices and
+# published at https://data.relaton.org/mixnmatch/{flavor}.tsv.
+#
+# Run it on the dumps schedule, after (or alongside) the export walk: a
+# catalogue rides the same generation id as the flavor's JSONL/RDF snapshot,
+# and an unchanged generation skips without reading the dataset. Slices are
+# sequential (max-parallel 1) — concurrent heavy legs trip D1's burst window.
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: Flavor id (e.g. iso, rfc) or "all"
+        required: true
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixnmatch-fleet
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      flavors: ${{ steps.list.outputs.flavors }}
+    steps:
+      - id: list
+        env:
+          API: https://api-relaton-org.relaton.workers.dev
+          FLAVOR: ${{ inputs.flavor }}
+        run: |
+          if [ "$FLAVOR" != "all" ]; then
+            echo "flavors=[\"$FLAVOR\"]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The API's flavor registry is the membership list; flavors with no
+          # indexed rows yet answer "no records" and are skipped in the walk.
+          curl -sf "$API/v3/flavors" \
+            | python3 -c "import json,sys; print('flavors=' + json.dumps([f['flavor'] for f in json.load(sys.stdin).get('flavors', [])]))" \
+            >> "$GITHUB_OUTPUT"
+
+  export:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        flavor: ${{ fromJSON(needs.plan.outputs.flavors) }}
+    name: mixnmatch / ${{ matrix.flavor }}
+    steps:
+      - name: Build the catalogue
+        env:
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          BASE: https://data.relaton.org
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          CURSOR=""
+          DONE=false
+          for i in $(seq 1 60); do
+            RESP=""
+            for attempt in 1 2 3 4; do
+              [ "$attempt" != "1" ] && sleep 90
+              RESP=$(curl -s --max-time 900 -X POST \
+                -H "Authorization: Bearer $ADMIN_TOKEN" \
+                -H "content-type: application/json" \
+                -d "{\"cursor\":\"$CURSOR\"}" \
+                "$BASE/admin/mixnmatch/$FLAVOR")
+              [ -n "$RESP" ] && break
+              echo "  slice $i attempt $attempt unreachable — backing off"
+            done
+            if [ -z "$RESP" ]; then
+              echo "::error::mixnmatch $FLAVOR: slice $i unreachable"
+              exit 1
+            fi
+            ERR=$(printf '%s' "$RESP" | python3 -c "import json,sys; print(json.load(sys.stdin).get('error', ''))")
+            if [ -n "$ERR" ]; then
+              case "$ERR" in
+                *"no records"*) echo "  $FLAVOR: $ERR (nothing to catalogue)"; exit 0 ;;
+                *) echo "::error::mixnmatch $FLAVOR: $ERR"; exit 1 ;;
+              esac
+            fi
+            read -r DONE SKIPPED RECORDS CURSOR <<< "$(printf '%s' "$RESP" | python3 -c "import json,sys; d=json.load(sys.stdin); print(str(d.get('done', False)).lower(), str(d.get('skipped', False)).lower(), d.get('records', 0), d.get('next_cursor') or '')")"
+            echo "  slice $i: done=$DONE skipped=$SKIPPED records=$RECORDS"
+            if [ "$DONE" = "true" ]; then break; fi
+          done
+          if [ "$DONE" != "true" ]; then
+            echo "::error::mixnmatch $FLAVOR: not finished after 60 slices"
+            exit 1
+          fi
+
+# Dispatch: gh workflow run mixnmatch.yml -f flavor=all

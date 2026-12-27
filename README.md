@@ -12,6 +12,7 @@ this repo's issue tracker.
 - **Manifest + checksums** per snapshot (sha256 per file + dataset manifest)
 - **Provenance metadata**: source repos, index generation sha, export date
 - **CC-BY licensing statement** on the metadata
+- **Wikidata Mix'n'Match catalogues** per flavor (TSV), streamed from shards
 
 OpenCitations-style full dumps: researchers, model trainers, and mirror
 operators consume bulk instead of hammering the API.
@@ -37,6 +38,64 @@ snapshots/{flavor}/{generation}/rdf/shard-{NNNN}.nt
 - Shards are served with `content-type: application/n-triples` and the same
   immutable cache policy as the JSONL shards. They are a derived view of
   the JSONL snapshot — the JSONL shards remain the canonical dump.
+
+## Wikidata Mix'n'Match catalogues (TSV)
+
+Every flavor's index is also published as a
+[Wikidata Mix'n'Match](https://mix-n-match.toolforge.org/) catalogue — one
+TSV row per corpus key, streamed from immutable shards:
+
+```
+https://data.relaton.org/mixnmatch/{flavor}.tsv           # the catalogue (latest generation)
+https://data.relaton.org/mixnmatch/{flavor}/latest        # generation + shard URLs
+https://data.relaton.org/mixnmatch/{flavor}/manifest.json # rows, bytes, per-shard sha256
+https://data.relaton.org/mixnmatch                        # fleet manifest (every flavor)
+```
+
+Columns (tab-separated, header row first):
+
+| column | value |
+|---|---|
+| `id` | the corpus key — the Mix'n'Match entry ID |
+| `name` | the main title (falls back to the docid) — Mix'n'Match's entry-name column |
+| `description` | the abstract, whitespace-flattened, capped at 255 characters |
+| `url` | the canonical API document URL, `https://api.relaton.org/v3/documents/{key}` |
+| `flavor` | the data flavor (`iso`, `ietf`, `3gpp`, ...) |
+| `docid` | the primary document identifier |
+| `year` | published year (blank when none) |
+| `status` | status stage (blank when none) |
+
+`name`, `description` and `url` are the header names Mix'n'Match's importer
+recognizes (any other header is ignored there); `flavor`, `docid`, `year`,
+`status` are extra columns for downstream consumers.
+
+Rows come from `documents_search` (the ingest-time query projection) in key
+order, written as 20k-row / 8 MiB TSV shards under
+`mixnmatch/{flavor}/{generation}/shard-NNNN.tsv`, the same generation id as
+the flavor's JSONL/RDF snapshot. `GET /mixnmatch/{flavor}.tsv` concatenates
+the header and the shards on the fly — no flavor is loaded into memory.
+Rebuild with `gh workflow run mixnmatch.yml -f flavor=all` on the dumps
+schedule: generations that did not change skip without reading, and a
+per-flavor run takes one call per 20k rows.
+
+### Importing into Mix'n'Match
+
+1. Open [mix-n-match.toolforge.org](https://mix-n-match.toolforge.org/) →
+   **Import**.
+2. Create a new catalogue: give it a name (e.g. `Relaton ISO`), the Wikidata
+   property whose values its matched items will carry (an external-identifier
+   property for the standard), and as the **Source** the flavor's catalogue
+   URL, `https://data.relaton.org/mixnmatch/iso.tsv`. Because the source is a
+   URL, the catalogue can be re-scraped ("Reload") after each dumps refresh.
+   Pick **tab**-separated, not comma.
+3. The header check marks `id`, `name`, `description`, `url` as recognized
+   (`flavor`, `docid`, `year`, `status` show as `?` and are ignored). Press
+   **Test** (up to 1000 rows, no changes), then **Looks good, queue
+   import/update**.
+4. Matching: auto-match on `name` (titles), using the `docid` and `year`
+   columns to disambiguate editions, and reconcile in the catalogue's
+   matching view. The `id` column is the Relaton corpus key and `url` opens
+   the API record the entry came from.
 
 ## SPARQL 1.1 endpoint (read-only)
 
